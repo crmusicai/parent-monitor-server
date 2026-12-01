@@ -2442,6 +2442,17 @@ wss.on('connection', (ws, req) => {
         sendWs(s.aWs, { type: 'call_ringing', sessionId: s.id, childId: s.childId });
         return;
       }
+      if (s.initiatorRole === 'child') {
+        // Child-initiated call (2026-12-02): the invited party is the
+        // PARENT - the ack comes from one of the parent's live sockets
+        // (the phone that is ringing) and goes to the calling child,
+        // whose app then shows "Ringing..." and plays ringback.
+        const set = liveParents.get(s.parentId);
+        if (!set || !set.has(ws)) return;
+        s.ringingAcked = true;
+        sendWs(s.childWs, { type: 'call_ringing', sessionId: s.id, childId: s.childId });
+        return;
+      }
       if (ws !== s.childWs) return; // only the invited child can ack
       s.ringingAcked = true;
       if (s.parentWs) {
