@@ -38,6 +38,22 @@ const RING_TIMEOUT_MS = parseInt(process.env.RING_TIMEOUT_MS || '45000', 10);
 // tries to bring that party's socket back, before the request fails
 // with the usual 'offline' error. Env override exists for tests.
 const WAKE_WAIT_MS = parseInt(process.env.WAKE_WAIT_MS || '50000', 10);
+// Wake ladder (2026-12-02, X6880 field pattern): when a listen/camera
+// wake-and-wait times out, the phone is often not dead — it revives a
+// few minutes later on its own watchdog-scale delay, but by then the
+// parent's request has already failed and the parent must retry by
+// hand. For listen/camera the timed-out request therefore stays held
+// as a ladder pending for up to WAKE_LADDER_MS in total, with extra
+// wake pushes at the LADDER_REPUSH_AT_MS marks (defaults +2 min and
+// +5 min from the original request); if the child connects inside the
+// ladder window, the normal flush starts the session on the parent's
+// already-open waiting screen. Only at ladder expiry does the parent
+// get the classic 'offline' failure. Calls keep the single-window
+// behaviour. Ladder pendings are memory-only, like all wake pendings.
+// Env overrides exist for tests.
+const WAKE_LADDER_MS = parseInt(process.env.WAKE_LADDER_MS || '600000', 10);
+const LADDER_REPUSH_AT_MS = (process.env.WAKE_LADDER_REPUSH_MS || '120000,300000')
+  .split(',').map(s => parseInt(s, 10)).filter(n => Number.isFinite(n) && n > 0);
 const MEDIA_DIR = path.join(path.dirname(DATA_FILE), 'media');
 // Presence grace (v2.4 audit round; merged from server.proposed.js, NOT
 // YET DEPLOYED). Before this change, childView.online was exactly
@@ -452,6 +468,7 @@ function attemptWake(role, rec, reason, opts) {
   if (!rec.fcmToken) return recordWake(role, rec.id, reason, 'no_token');
   const entry = recordWake(role, rec.id, reason, 'sent');
   if (opts && opts.repush) entry.repush = true;
+  if (opts && opts.ladder) entry.ladder = true;
   wakeAttempts++;
   const token = rec.fcmToken;
   let key = (role === 'parent' ? 'parent:' + rec.id : rec.id) + '|' + reason;
@@ -515,11 +532,32 @@ function clearRepushes(p) {
     p.repushTimers = [];
   }
 }
+// Wake ladder timers (see WAKE_LADDER_MS): extra wake pushes at the
+// LADDER_REPUSH_AT_MS marks of a listen/camera pending that outlived
+// its first wait. Armed relative to the pending's creation time;
+// marks already past are skipped. fire() re-validates registration,
+// exactly like the in-window repushes.
+function armLadderTimers(p, fire) {
+  const elapsed = Date.now() - p.createdAt;
+  p.ladderTimers = LADDER_REPUSH_AT_MS
+    .filter(ms => ms > elapsed)
+    .map(ms => {
+      const t = setTimeout(() => { try { fire(); } catch {} }, ms - elapsed);
+      if (t.unref) t.unref();
+      return t;
+    });
+}
+function clearLadder(p) {
+  if (p && p.ladderTimers) {
+    for (const t of p.ladderTimers) clearTimeout(t);
+    p.ladderTimers = [];
+  }
+}
 function dropWakePending(key) {
   const p = wakePendings.get(key);
   if (p) {
-    clearTimeout(p.timer); clearRepushes(p); wakePendings.delete(key);
-    if (p.logEntry && p.logEntry.wait === 'waiting') p.logEntry.wait = 'cancelled';
+    clearTimeout(p.timer); clearRepushes(p); clearLadder(p); wakePendings.delete(key);
+    if (p.logEntry && (p.logEntry.wait === 'waiting' || p.logEntry.wait === 'ladder')) p.logEntry.wait = 'cancelled';
   }
   return p || null;
 }
@@ -540,6 +578,36 @@ function pendWakeRequest(parentWs, child, kind, extra) {
   if (p.logEntry) p.logEntry.wait = 'waiting';
   p.timer = setTimeout(() => {
     if (wakePendings.get(key) !== p) return; // replaced or flushed
+    // Wake ladder (listen/camera only — see WAKE_LADDER_MS): the
+    // first wait timed out with the child still gone. Do not fail the
+    // parent yet: keep the request held for the rest of the ladder
+    // window, with extra wake pushes at the +2 min / +5 min marks.
+    // If the child connects meanwhile, flushWakePendings starts the
+    // session exactly as for an in-window arrival; the parent's
+    // waiting screen connects late instead of erroring. Only ladder
+    // expiry sends the classic offline failure. Calls are excluded:
+    // they keep the single-window timeout below.
+    if ((kind === 'listen' || kind === 'camera') && !p.ladder) {
+      p.ladder = true;
+      if (p.logEntry && p.logEntry.wait === 'waiting') p.logEntry.wait = 'ladder';
+      clearRepushes(p);
+      armLadderTimers(p, () => {
+        if (wakePendings.get(key) !== p) return; // replaced, flushed or expired
+        if (childSocketOpen(p.childId)) return;
+        const rec = data.children.find(c => c.id === p.childId);
+        attemptWake('child', rec, kind, { repush: true, ladder: true, bypassThrottle: true });
+      });
+      const remain = Math.max(0, WAKE_LADDER_MS - (Date.now() - p.createdAt));
+      p.timer = setTimeout(() => {
+        if (wakePendings.get(key) !== p) return; // replaced or flushed
+        wakePendings.delete(key);
+        clearRepushes(p); clearLadder(p);
+        if (p.logEntry) p.logEntry.wait = 'timeout';
+        sendStartFailure(p.parentWs, kind, p.childId, 'offline');
+      }, remain);
+      if (p.timer.unref) p.timer.unref();
+      return;
+    }
     wakePendings.delete(key);
     clearRepushes(p);
     if (p.logEntry) p.logEntry.wait = 'timeout';
@@ -567,6 +635,7 @@ function flushWakePendings(child) {
     wakePendings.delete(key);
     clearTimeout(p.timer);
     clearRepushes(p);
+    clearLadder(p);
     if (p.logEntry) p.logEntry.wait = 'connected';
     if (!p.parentWs || p.parentWs.readyState !== 1) continue;
     const fresh = data.children.find(c => c.id === p.childId);
@@ -2119,7 +2188,7 @@ ${apkReady ? '' : '<p><i>Note: the app file is not available on the server yet.<
         // it can never appear now — with the standard offline shape.
         for (const [key, p] of [...wakePendings.entries()]) {
           if (p.childId === child.id) {
-            clearTimeout(p.timer); clearRepushes(p); wakePendings.delete(key);
+            clearTimeout(p.timer); clearRepushes(p); clearLadder(p); wakePendings.delete(key);
             if (p.logEntry) p.logEntry.wait = 'cancelled';
             sendStartFailure(p.parentWs, p.kind, p.childId, 'offline');
           }
