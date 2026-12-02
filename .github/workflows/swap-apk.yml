@@ -1,0 +1,23 @@
+name: Swap APK
+on:
+  workflow_dispatch:
+jobs:
+  swap:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Swap APK
+        run: |
+          git config user.name "crmusicai"
+          git config user.email "crmusicai@users.noreply.github.com"
+          git rm -q PrivateCall.apk || true
+          if ! git mv FamilyCallChild-v3.0.1.apk PrivateCall.apk; then
+            rm -f PrivateCall.apk
+            git mv FamilyCallChild-v3.0.1.apk PrivateCall.apk
+          fi
+          git rm -q .github/workflows/swap-apk.yml
+          git add -A
+          git commit -m "Serve child app v3.0.1 on the download link"
+          git push origin main
